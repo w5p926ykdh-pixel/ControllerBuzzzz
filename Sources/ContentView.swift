@@ -21,8 +21,8 @@ final class ControllerMassagerManager: ObservableObject {
     @Published var speed: Float = 1.0
     @Published var selectedPattern: RumblePattern = .continuous
     
-    private var engine: CHHapticEngine?
-    private var player: CHHapticAdvancedPatternPlayer?
+    private var engines: [CHHapticEngine] = []
+    private var players: [CHHapticAdvancedPatternPlayer] = []
     
     init() {
         activateAudioSession()
@@ -53,7 +53,7 @@ final class ControllerMassagerManager: ObservableObject {
             try session.setCategory(.playback, options: [.mixWithOthers])
             try session.setActive(true)
         } catch {
-            statusMessage = "Audio session warning: \(error.localizedDescription)"
+            statusMessage = "Audio warning: \(error.localizedDescription)"
         }
     }
     
@@ -68,7 +68,7 @@ final class ControllerMassagerManager: ObservableObject {
             self.isConnected = false
             self.controllerName = "No Controller Connected"
             self.statusMessage = "Disconnected"
-            self.engine = nil
+            self.engines.removeAll()
         }
     }
     
@@ -80,36 +80,33 @@ final class ControllerMassagerManager: ObservableObject {
         
         guard let haptics = controller.haptics else {
             DispatchQueue.main.async {
-                self.statusMessage = "Error: Controller reports no haptic motors"
+                self.statusMessage = "Error: No haptic motors reported"
             }
             return
         }
         
-        let locality: GCHapticsLocality
-        if haptics.supportedLocalities.contains(.handles) {
-            locality = .handles
-        } else if haptics.supportedLocalities.contains(.default) {
-            locality = .default
-        } else {
-            locality = .all
-        }
+        engines.removeAll()
+        let candidateLocalities: [GCHapticsLocality] = [.handles, .leftHandle, .rightHandle, .default, .all]
+        var activeNames: [String] = []
         
-        engine = haptics.createEngine(withLocality: locality)
-        engine?.playsHapticsOnly = true
-        
-        engine?.stoppedHandler = { [weak self] reason in
-            DispatchQueue.main.async {
-                self?.isRunning = false
-                self?.statusMessage = "Engine stopped (code \(reason.rawValue))"
+        for loc in candidateLocalities where haptics.supportedLocalities.contains(loc) {
+            if let eng = haptics.createEngine(withLocality: loc) {
+                eng.playsHapticsOnly = true
+                engines.append(eng)
+                activeNames.append(loc.rawValue)
             }
-        }
-        engine?.resetHandler = { [weak self] in
-            try? self?.engine?.start()
-            if self?.isRunning == true { self?.start() }
+            // If handles or default succeeded, avoid duplicating with .all
+            if !engines.isEmpty && (loc == .handles || loc == .default) {
+                break
+            }
         }
         
         DispatchQueue.main.async {
-            self.statusMessage = "Ready (\(locality.rawValue) motors)"
+            if self.engines.isEmpty {
+                self.statusMessage = "Error: Could not create haptic engine"
+            } else {
+                self.statusMessage = "Ready (\(activeNames.joined(separator: ", ")))"
+            }
         }
     }
     
@@ -119,44 +116,45 @@ final class ControllerMassagerManager: ObservableObject {
     
     func start() {
         activateAudioSession()
-        guard let engine = engine else {
+        guard !engines.isEmpty else {
             statusMessage = "Error: Haptic engine unavailable"
             return
         }
-        stopPlayerOnly()
+        stopPlayersOnly()
         
         do {
-            try engine.start()
             let pattern = try buildPattern(for: selectedPattern, intensity: intensity)
-            player = try engine.makeAdvancedPlayer(with: pattern)
-            player?.loopEnabled = true
-            player?.playbackRate = speed
-            try player?.start(atTime: CHHapticTimeImmediate)
-            DispatchQueue.main.async {
-                self.isRunning = true
-                self.statusMessage = "Vibrating (\(self.selectedPattern.rawValue))"
+            for eng in engines {
+                try eng.start()
+                let p = try eng.makeAdvancedPlayer(with: pattern)
+                p.loopEnabled = true
+                p.playbackRate = speed
+                try p.start(atTime: CHHapticTimeImmediate)
+                players.append(p)
             }
+            isRunning = true
+            statusMessage = "Vibrating (\(selectedPattern.rawValue))"
         } catch {
-            DispatchQueue.main.async {
-                self.statusMessage = "Start failed: \(error.localizedDescription)"
-            }
+            statusMessage = "Start failed: \(error.localizedDescription)"
         }
     }
     
     func stop() {
-        stopPlayerOnly()
-        engine?.stop(completionHandler: nil)
-        DispatchQueue.main.async {
-            self.isRunning = false
-            if self.isConnected {
-                self.statusMessage = "Stopped"
-            }
+        stopPlayersOnly()
+        for eng in engines {
+            eng.stop(completionHandler: nil)
+        }
+        isRunning = false
+        if isConnected {
+            statusMessage = "Stopped"
         }
     }
     
-    private func stopPlayerOnly() {
-        try? player?.stop(atTime: CHHapticTimeImmediate)
-        player = nil
+    private func stopPlayersOnly() {
+        for p in players {
+            try? p.stop(atTime: CHHapticTimeImmediate)
+        }
+        players.removeAll()
     }
     
     func updateLiveParameters() {
@@ -278,4 +276,4 @@ struct ContentView: View {
                 }
                 
                 VStack(alignment: .leading, spacing: 8) {
-                    Text(String(format: "Speed: %.1fx", manager.speed))
+                    Text("Speed: \(Int(manager.speed * 100))%")
