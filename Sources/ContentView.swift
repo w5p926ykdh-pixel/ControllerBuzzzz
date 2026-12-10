@@ -85,7 +85,6 @@ final class ControllerMassagerManager: ObservableObject {
             return
         }
         
-        // Prefer .handles or .default first; .all often fails silently on Bluetooth controllers
         let locality: GCHapticsLocality
         if haptics.supportedLocalities.contains(.handles) {
             locality = .handles
@@ -279,3 +278,4 @@ struct ContentView: View {
                 }
                 
                 VStack(alignment: .leading, spacing: 8) {
+                    Text(String(format: "Speed: %.1fx", manager.speed))
