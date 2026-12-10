@@ -1,6 +1,7 @@
 import SwiftUI
 import GameController
 import CoreHaptics
+import AVFoundation
 
 enum RumblePattern: String, CaseIterable, Identifiable {
     case continuous = "Continuous"
@@ -13,6 +14,7 @@ enum RumblePattern: String, CaseIterable, Identifiable {
 
 final class ControllerMassagerManager: ObservableObject {
     @Published var controllerName: String = "No Controller Connected"
+    @Published var statusMessage: String = "Pair controller in iOS Bluetooth Settings"
     @Published var isConnected: Bool = false
     @Published var isRunning: Bool = false
     @Published var intensity: Float = 0.85
@@ -23,6 +25,9 @@ final class ControllerMassagerManager: ObservableObject {
     private var player: CHHapticAdvancedPatternPlayer?
     
     init() {
+        activateAudioSession()
+        GCController.shouldMonitorBackgroundEvents = true
+        
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(controllerConnected),
@@ -42,6 +47,16 @@ final class ControllerMassagerManager: ObservableObject {
         }
     }
     
+    private func activateAudioSession() {
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, options: [.mixWithOthers])
+            try session.setActive(true)
+        } catch {
+            statusMessage = "Audio session warning: \(error.localizedDescription)"
+        }
+    }
+    
     @objc private func controllerConnected(_ notification: Notification) {
         guard let controller = notification.object as? GCController else { return }
         setupController(controller)
@@ -52,6 +67,7 @@ final class ControllerMassagerManager: ObservableObject {
         DispatchQueue.main.async {
             self.isConnected = false
             self.controllerName = "No Controller Connected"
+            self.statusMessage = "Disconnected"
             self.engine = nil
         }
     }
@@ -62,18 +78,39 @@ final class ControllerMassagerManager: ObservableObject {
             self.isConnected = true
         }
         
-        guard let haptics = controller.haptics else { return }
-        let locality: GCHapticsLocality = haptics.supportedLocalities.contains(.all)
-            ? .all
-            : (haptics.supportedLocalities.contains(.handles) ? .handles : .default)
+        guard let haptics = controller.haptics else {
+            DispatchQueue.main.async {
+                self.statusMessage = "Error: Controller reports no haptic motors"
+            }
+            return
+        }
+        
+        // Prefer .handles or .default first; .all often fails silently on Bluetooth controllers
+        let locality: GCHapticsLocality
+        if haptics.supportedLocalities.contains(.handles) {
+            locality = .handles
+        } else if haptics.supportedLocalities.contains(.default) {
+            locality = .default
+        } else {
+            locality = .all
+        }
         
         engine = haptics.createEngine(withLocality: locality)
-        engine?.stoppedHandler = { [weak self] _ in
-            DispatchQueue.main.async { self?.isRunning = false }
+        engine?.playsHapticsOnly = true
+        
+        engine?.stoppedHandler = { [weak self] reason in
+            DispatchQueue.main.async {
+                self?.isRunning = false
+                self?.statusMessage = "Engine stopped (code \(reason.rawValue))"
+            }
         }
         engine?.resetHandler = { [weak self] in
             try? self?.engine?.start()
             if self?.isRunning == true { self?.start() }
+        }
+        
+        DispatchQueue.main.async {
+            self.statusMessage = "Ready (\(locality.rawValue) motors)"
         }
     }
     
@@ -82,7 +119,11 @@ final class ControllerMassagerManager: ObservableObject {
     }
     
     func start() {
-        guard let engine = engine else { return }
+        activateAudioSession()
+        guard let engine = engine else {
+            statusMessage = "Error: Haptic engine unavailable"
+            return
+        }
         stopPlayerOnly()
         
         do {
@@ -92,16 +133,26 @@ final class ControllerMassagerManager: ObservableObject {
             player?.loopEnabled = true
             player?.playbackRate = speed
             try player?.start(atTime: CHHapticTimeImmediate)
-            DispatchQueue.main.async { self.isRunning = true }
+            DispatchQueue.main.async {
+                self.isRunning = true
+                self.statusMessage = "Vibrating (\(self.selectedPattern.rawValue))"
+            }
         } catch {
-            print("Haptics error: \(error.localizedDescription)")
+            DispatchQueue.main.async {
+                self.statusMessage = "Start failed: \(error.localizedDescription)"
+            }
         }
     }
     
     func stop() {
         stopPlayerOnly()
         engine?.stop(completionHandler: nil)
-        DispatchQueue.main.async { self.isRunning = false }
+        DispatchQueue.main.async {
+            self.isRunning = false
+            if self.isConnected {
+                self.statusMessage = "Stopped"
+            }
+        }
     }
     
     private func stopPlayerOnly() {
@@ -116,7 +167,7 @@ final class ControllerMassagerManager: ObservableObject {
     
     private func buildPattern(for type: RumblePattern, intensity: Float) throws -> CHHapticPattern {
         let level = max(0.05, min(1.0, intensity))
-        let sharpness = CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.4)
+        let sharpness = CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.5)
         let strength = CHHapticEventParameter(parameterID: .hapticIntensity, value: level)
         
         var events: [CHHapticEvent] = []
@@ -127,7 +178,7 @@ final class ControllerMassagerManager: ObservableObject {
                 eventType: .hapticContinuous,
                 parameters: [strength, sharpness],
                 relativeTime: 0,
-                duration: 1.0
+                duration: 2.0
             ))
             
         case .pulse:
@@ -135,13 +186,13 @@ final class ControllerMassagerManager: ObservableObject {
                 eventType: .hapticContinuous,
                 parameters: [strength, sharpness],
                 relativeTime: 0,
-                duration: 0.25
+                duration: 0.3
             ))
             events.append(CHHapticEvent(
                 eventType: .hapticContinuous,
                 parameters: [CHHapticEventParameter(parameterID: .hapticIntensity, value: 0)],
-                relativeTime: 0.25,
-                duration: 0.25
+                relativeTime: 0.3,
+                duration: 0.3
             ))
             
         case .wave:
@@ -166,19 +217,19 @@ final class ControllerMassagerManager: ObservableObject {
                 eventType: .hapticContinuous,
                 parameters: [strength, sharpness],
                 relativeTime: 0.0,
-                duration: 0.14
+                duration: 0.15
             ))
             events.append(CHHapticEvent(
                 eventType: .hapticContinuous,
                 parameters: [CHHapticEventParameter(parameterID: .hapticIntensity, value: level * 0.75), sharpness],
-                relativeTime: 0.22,
-                duration: 0.14
+                relativeTime: 0.24,
+                duration: 0.15
             ))
             events.append(CHHapticEvent(
                 eventType: .hapticContinuous,
                 parameters: [CHHapticEventParameter(parameterID: .hapticIntensity, value: 0)],
-                relativeTime: 0.36,
-                duration: 0.54
+                relativeTime: 0.39,
+                duration: 0.55
             ))
         }
         
@@ -192,13 +243,18 @@ struct ContentView: View {
     var body: some View {
         NavigationView {
             VStack(spacing: 24) {
-                HStack {
-                    Circle()
-                        .fill(manager.isConnected ? Color.green : Color.red)
-                        .frame(width: 12, height: 12)
-                    Text(manager.controllerName)
-                        .font(.headline)
-                    Spacer()
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Circle()
+                            .fill(manager.isConnected ? Color.green : Color.red)
+                            .frame(width: 12, height: 12)
+                        Text(manager.controllerName)
+                            .font(.headline)
+                        Spacer()
+                    }
+                    Text(manager.statusMessage)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
                 }
                 .padding()
                 .background(Color(.secondarySystemBackground))
@@ -223,28 +279,3 @@ struct ContentView: View {
                 }
                 
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Speed: \(String(format: "%.1fx", manager.speed))")
-                        .font(.subheadline.bold())
-                    Slider(value: $manager.speed, in: 0.5...2.5, step: 0.1) { editing in
-                        if !editing { manager.updateLiveParameters() }
-                    }
-                }
-                
-                Spacer()
-                
-                Button(action: { manager.toggle() }) {
-                    Text(manager.isRunning ? "STOP" : "START")
-                        .font(.title2.bold())
-                        .foregroundColor(.white)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 18)
-                        .background(manager.isConnected ? (manager.isRunning ? Color.red : Color.blue) : Color.gray)
-                        .cornerRadius(16)
-                }
-                .disabled(!manager.isConnected)
-            }
-            .padding()
-            .navigationTitle("Controller Massager")
-        }
-    }
-}
